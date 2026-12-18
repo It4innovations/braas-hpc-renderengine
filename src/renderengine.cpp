@@ -68,6 +68,8 @@
 
 #include <chrono>
 #include <thread>
+#include <mutex>
+#include <vector>
 
 #include <cstdint>
 #include <type_traits>
@@ -131,6 +133,9 @@ bool USE_GPUJPEG = true;
 bool USE_GPUJPEG = false;
 #endif
 
+// largest width/height accepted from the peer (recv_cam_data)
+#define RENDERENGINE_MAX_RESOLUTION 32768
+
 #define CHECK_MAGIC_NUMBER(data) \
 	if ((data).magic_number != 999) { \
 		std::cerr << "Magic number mismatch! (" << __FILE__ << ":" << __LINE__ << ")" << std::endl; \
@@ -187,6 +192,38 @@ size_t polys_size = 0;
 
 int active_gpu = 1;
 float local_fps = 0;
+
+// Pixel format negotiation (client side, see renderengine_pixel_format)
+#define PIXFMT_SOURCE_NONE 0           // no frame received yet on this connection
+#define PIXFMT_SOURCE_ANNOUNCED 1      // the server announced its pixel format
+#define PIXFMT_SOURCE_FRAME_HEADER 2   // frame protocol (stream codecs): the frame header describes it
+#define PIXFMT_SOURCE_CLIENT 3         // older server without announcement: the settings of the client
+#define PIXFMT_SOURCE_DETECTED 4       // older server without announcement: detected by the client (Auto)
+
+bool g_pixsize_auto = false;           // set_pixsize(0): follow the server
+size_t g_pixsize_manual = PIX_SIZE;    // set_pixsize(8/16/32): used for servers without announcement
+bool g_gpujpeg_manual = USE_GPUJPEG;   // enable_gpujpeg(): used for servers without announcement
+int g_pixfmt_source = PIXFMT_SOURCE_NONE;
+bool g_verify_legacy_guess = false;    // Auto + older server: check that the guessed frame size was right
+std::string g_last_error;              // last protocol error, for the user interface
+
+// buffers/texture are reallocated by the render thread (pixel format of the server) and used by the
+// drawing thread
+std::recursive_mutex g_buffers_mutex;
+
+#ifdef WITH_CLIENT_EPOXY
+// what the GL texture and PBO were allocated for (draw_texture() follows the buffers lazily)
+bool g_gl_allocated = false;
+int g_gl_width = 0;
+int g_gl_height = 0;
+size_t g_gl_pix_size = 0;
+#endif
+
+static void set_last_error(const std::string& message)
+{
+	g_last_error = message;
+	fprintf(stderr, "BRaaS-HPC renderengine: %s\n", message.c_str());
+}
 
 /////////////////////////
 // Platform-specific high-resolution timer
@@ -318,7 +355,7 @@ void check_exit()
   { \
     if (stmt != gpuSuccess) { \
       char err[1024]; \
-      sprintf(err, \
+      snprintf(err, sizeof(err), \
               "CUDA error: %s: %s in %s, line %d", \
               gpuGetErrorName(stmt), \
               gpuGetErrorString(stmt), \
@@ -337,7 +374,7 @@ bool gpu_error_(gpuError_t result, const std::string& stmt)
 		return false;
 
 	char err[1024];
-	sprintf(err,
+	snprintf(err, sizeof(err),
 		"CUDA error at %s: %s: %s",
 		stmt.c_str(),
 		gpuGetErrorName(result),
@@ -366,115 +403,102 @@ void cuda_set_device()
 #endif
 }
 
+#ifdef WITH_CLIENT_EPOXY
+// GL texture + PBO for the current size and texel size (needs the GL context of the caller)
+static void setup_gl()
+{
+	GLuint pboIds[1];      // IDs of PBO
+	GLuint textureIds[1];  // ID of texture
+
+	glGenTextures(1, textureIds);
+	g_textureId = textureIds[0];
+
+	glBindTexture(GL_TEXTURE_2D, g_textureId);
+
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+
+	if (PIX_SIZE == TCP_PIX_SIZE_F32) {
+		glTexImage2D(GL_TEXTURE_2D,
+			0,
+			GL_RGBA32F,
+			g_renderengine_data.width,
+			g_renderengine_data.height,
+			0,
+			GL_RGBA,
+			GL_FLOAT,
+			NULL);
+	}
+	else if (PIX_SIZE == TCP_PIX_SIZE_U16) {
+		glTexImage2D(GL_TEXTURE_2D,
+			0,
+			GL_RGBA16F,
+			g_renderengine_data.width,
+			g_renderengine_data.height,
+			0,
+			GL_RGBA,
+			GL_HALF_FLOAT,
+			NULL);
+	}
+	else { // TCP_PIX_SIZE_U8
+		glTexImage2D(GL_TEXTURE_2D,
+			0,
+			GL_RGBA,
+			g_renderengine_data.width,
+			g_renderengine_data.height,
+			0,
+			GL_RGBA,
+			GL_UNSIGNED_BYTE,
+			NULL);
+	}
+
+	glBindTexture(GL_TEXTURE_2D, 0);
+
+	glGenBuffers(1, pboIds);
+	g_bufferId = pboIds[0];
+
+	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
+
+	glBufferData(GL_PIXEL_UNPACK_BUFFER,
+		(size_t)g_renderengine_data.width * g_renderengine_data.height * 4 * PIX_SIZE,
+		0,
+		GL_DYNAMIC_COPY);
+
+	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+#if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
+	cuda_assert(gpuGLRegisterBufferObject(g_bufferId));
+#endif
+
+	g_gl_allocated = true;
+	g_gl_width = g_renderengine_data.width;
+	g_gl_height = g_renderengine_data.height;
+	g_gl_pix_size = PIX_SIZE;
+}
+
+static void free_gl()
+{
+	if (!g_gl_allocated)
+		return;
+
+#if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
+	cuda_assert(cudaGLUnregisterBufferObject(g_bufferId));
+#endif
+	glDeleteBuffers(1, &g_bufferId);
+	glDeleteTextures(1, &g_textureId);
+	g_gl_allocated = false;
+}
+#endif
+
 void setup_texture(bool use_gl)
 {
 	cuda_set_device();
 
 #ifdef WITH_CLIENT_EPOXY
-	if (use_gl) {
-		GLuint pboIds[1];      // IDs of PBO
-		GLuint textureIds[1];  // ID of texture
-
-		glGenTextures(1, textureIds);
-		g_textureId = textureIds[0];
-
-		glBindTexture(GL_TEXTURE_2D, g_textureId);
-		//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
-		//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
-
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-
-		//glTexImage2D(GL_TEXTURE_2D,
-		//	0,
-		//	GL_RGBA8,
-		//	g_renderengine_data.width,
-		//	g_renderengine_data.height,
-		//	0,
-		//	GL_RGBA,
-		//	GL_UNSIGNED_BYTE,
-		//	NULL);
-
-//		glTexImage2D(GL_TEXTURE_2D,
-//			0,
-//
-//#ifdef TCP_PIX_SIZE_F32
-//			GL_RGBA,
-//#elif defined(TCP_PIX_SIZE_U16)
-//			GL_RGBA16F,
-//#else //TCP_PIX_SIZE_U8
-//			GL_RGBA,
-//#endif
-//
-//			g_renderengine_data.width,
-//			g_renderengine_data.height,
-//			0,
-//			GL_RGBA,
-//#ifdef TCP_PIX_SIZE_F32
-//			GL_FLOAT,
-//#elif defined(TCP_PIX_SIZE_U16)
-//			GL_HALF_FLOAT,
-//#else //TCP_PIX_SIZE_U8
-//			GL_UNSIGNED_BYTE,
-//#endif
-//			NULL);
-		if (PIX_SIZE == TCP_PIX_SIZE_F32) {
-			glTexImage2D(GL_TEXTURE_2D,
-				0,
-				GL_RGBA,
-				g_renderengine_data.width,
-				g_renderengine_data.height,
-				0,
-				GL_RGBA,
-				GL_FLOAT,
-				NULL);
-		}
-		else if (PIX_SIZE == TCP_PIX_SIZE_U16) {
-			glTexImage2D(GL_TEXTURE_2D,
-				0,
-				GL_RGBA16F,
-				g_renderengine_data.width,
-				g_renderengine_data.height,
-				0,
-				GL_RGBA,
-				GL_HALF_FLOAT,
-				NULL);
-		}
-		else { // TCP_PIX_SIZE_U8
-			glTexImage2D(GL_TEXTURE_2D,
-				0,
-				GL_RGBA,
-				g_renderengine_data.width,
-				g_renderengine_data.height,
-				0,
-				GL_RGBA,
-				GL_UNSIGNED_BYTE,
-				NULL);
-		}
-
-		glBindTexture(GL_TEXTURE_2D, 0);
-
-		glGenBuffers(1, pboIds);
-		g_bufferId = pboIds[0];
-
-		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
-
-		glBufferData(GL_PIXEL_UNPACK_BUFFER,
-			(size_t)g_renderengine_data.width * g_renderengine_data.height * 4 * PIX_SIZE,
-			0,
-			GL_DYNAMIC_COPY);
-
-		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-
-#if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
-		cuda_assert(gpuGLRegisterBufferObject(g_bufferId));
-#endif
-		//cuda_assert(cudaGLMapBufferObject((void**)&g_pixels_buf_d, g_bufferId));
-	}
+	if (use_gl)
+		setup_gl();
 #endif
 
 #if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
@@ -488,26 +512,15 @@ void free_texture(bool use_gl)
 	cuda_set_device();
 
 #ifdef WITH_CLIENT_EPOXY
-	//cuda_assert(cudaGLUnmapBufferObject(g_bufferId));
-
-	if (use_gl) {
-#if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
-		cuda_assert(cudaGLUnregisterBufferObject(g_bufferId));
-#endif
-	}
+	if (use_gl)
+		free_gl();
 #endif
 
 #if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
 	printf("Free texture Pointer: %zu\n", (size_t)g_pixels_buf_recv_d);
 	cuda_assert(gpuFree(g_pixels_buf_recv_d));
+	g_pixels_buf_recv_d = NULL;
 #endif	
-
-#ifdef WITH_CLIENT_EPOXY
-	if (use_gl) {
-		glDeleteFramebuffers(1, &g_bufferId);
-		glDeleteTextures(1, &g_textureId);
-	}
-#endif
 }
 
 void to_ortho(bool use_gl)
@@ -535,9 +548,20 @@ void to_ortho(bool use_gl)
 
 void draw_texture_internal(bool use_gl)
 {
+	std::lock_guard<std::recursive_mutex> lock(g_buffers_mutex);
 	cuda_set_device();
 #ifdef WITH_CLIENT_EPOXY
 	if (use_gl) {
+		// the render thread reallocates the buffers when the server sends another pixel format:
+		// (re)create the GL objects here, where the GL context is current
+		if (!g_gl_allocated || g_gl_width != g_renderengine_data.width ||
+			g_gl_height != g_renderengine_data.height || g_gl_pix_size != PIX_SIZE) {
+			free_gl();
+			setup_gl();
+		}
+		if (g_pixels_buf == NULL)
+			return;
+
 #if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
 		cuda_assert(cudaGLMapBufferObject((void**)&g_pixels_buf_d, g_bufferId));
 		cuda_assert(cudaMemcpy(g_pixels_buf_d, g_pixels_buf_recv_d, (size_t)g_renderengine_data.width * g_renderengine_data.height * 4 * PIX_SIZE,
@@ -654,6 +678,8 @@ void set_resolution(int width, int height)
 void resize_internal(int width, int height, bool use_gl)
 {
 	// reallocate also when the texel size changed (e.g. another stream codec with the same viewport size)
+	std::lock_guard<std::recursive_mutex> lock(g_buffers_mutex);
+
 	if (width == g_renderengine_data.width && height == g_renderengine_data.height && g_pixels_buf &&
 		g_alloc_pix_size == PIX_SIZE)
 		return;
@@ -691,65 +717,243 @@ void resize(int width, int height)
 	resize_internal(width, height, true);
 }
 
-int recv_pixels_data()
-{
-	cuda_set_device();
+static_assert(sizeof(renderengine_frame_header) == 32, "renderengine_frame_header must be 32 bytes");
+static_assert(sizeof(renderengine_pixel_format) == 32,
+	"renderengine_pixel_format must have the size of renderengine_frame_header");
 
-	if (g_renderengine_data.stream.codec != RENDERENGINE_CODEC_LEGACY) {
-		char* dmem = NULL;
-#if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
-		dmem = (char*)g_pixels_buf_recv_d;
-#endif
-		const int rc = tcpConnection.recv_frame(dmem, (char*)g_pixels_buf,
-			g_renderengine_data.width, g_renderengine_data.height, (int)PIX_SIZE * 8, &g_frame_header);
-		if (rc == 2) {
-			// lost the temporal reference -> ask the server for a key frame with the next camera update
-			g_renderengine_data.stream.request_keyframe = 1;
-		}
-		else if (rc == 0) {
-			g_renderengine_data.stream.request_keyframe = 0;
-		}
+static const char* pixfmt_encoding_name(int encoding)
+{
+	switch (encoding) {
+	case RENDERENGINE_ENCODING_RAW: return "raw";
+	case RENDERENGINE_ENCODING_GPUJPEG: return "GPUJPEG";
+	case RENDERENGINE_ENCODING_HDR_BLOCK: return "HDR block codec";
+	default: return "unknown";
 	}
-	else if (USE_GPUJPEG) {
-		//#ifdef TCP_PIX_SIZE_F32
-		//	int format = 2;
-		//#elif defined(TCP_PIX_SIZE_U16)
-		//	int format = 1;
-		//#else //TCP_PIX_SIZE_U8
-		
-		//#endif
+}
+
+// Client: reallocates the pixel buffers for another texel size. Runs in the render thread, the GL
+// texture follows in draw_texture().
+static void client_set_pix_size(size_t pix_size)
+{
+	if (pix_size == PIX_SIZE && g_alloc_pix_size == PIX_SIZE)
+		return;
+
+	std::lock_guard<std::recursive_mutex> lock(g_buffers_mutex);
+	PIX_SIZE = pix_size;
+	resize_internal(g_renderengine_data.width, g_renderengine_data.height, false);
+}
+
+// Client: payload of a legacy frame, encoded as PIX_SIZE / USE_GPUJPEG say
+static void recv_legacy_payload()
+{
+	if (USE_GPUJPEG) {
 #ifdef WITH_CLIENT_HDR_BLOCK_CODEC
 		int format = HDR_BLOCK_CODEC_FORMAT;
 #else
-		int format = 8;
-		if (PIX_SIZE == TCP_PIX_SIZE_F32) {
-			format = 32;
-		}
-		else if (PIX_SIZE == TCP_PIX_SIZE_U16) {
-			format = 16;
-		}
-		else { //TCP_PIX_SIZE_U8
-			format = 8;
-		}
+		int format = (int)PIX_SIZE * 8;
 #endif
 		tcpConnection.recv_gpujpeg(
 			(char*)g_pixels_buf_recv_d, (char*)g_pixels_buf, g_renderengine_data.width, g_renderengine_data.height, format);
 	}
 	else {
 		tcpConnection.recv_data_data((char*)g_pixels_buf,
-			g_renderengine_data.width * g_renderengine_data.height * PIX_SIZE * 4 /*, false*/);
+			(size_t)g_renderengine_data.width * g_renderengine_data.height * PIX_SIZE * 4 /*, false*/);
 
 #if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
-		cuda_assert(gpuMemcpy(g_pixels_buf_recv_d, //g_pixels_buf_d,
-			g_pixels_buf,
-			g_renderengine_data.width * g_renderengine_data.height * PIX_SIZE * 4,
-			gpuMemcpyHostToDevice));  // cudaMemcpyDefault gpuMemcpyHostToDevice
+		if (!tcpConnection.is_error()) {
+			cuda_assert(gpuMemcpy(g_pixels_buf_recv_d, //g_pixels_buf_d,
+				g_pixels_buf,
+				(size_t)g_renderengine_data.width * g_renderengine_data.height * PIX_SIZE * 4,
+				gpuMemcpyHostToDevice));  // cudaMemcpyDefault gpuMemcpyHostToDevice
+		}
 #endif
+	}
+}
 
-		//current_samples = ((int*)g_pixels_buf)[0];
+// Client: frame protocol (stream codecs), the header was read by recv_pixels_data()
+static bool recv_frame_protocol(const renderengine_frame_header& header)
+{
+	char* payload = tcpConnection.recv_frame_payload(header);
+	if (payload == NULL)
+		return false;
+
+	// follow the texel size the server actually sends (e.g. its fallback from the color managed
+	// JPEG to raw half): otherwise every frame would be skipped and the viewport stays black
+	if (header.width == g_renderengine_data.width && header.height == g_renderengine_data.height &&
+		(header.pixel_bits == 8 || header.pixel_bits == 16) && (size_t)header.pixel_bits != PIX_SIZE * 8) {
+		printf("Frame protocol: the server sends %d bit pixels (codec %d), switching from %d bit\n",
+			header.pixel_bits, header.codec, (int)PIX_SIZE * 8);
+		client_set_pix_size((size_t)header.pixel_bits / 8);
+	}
+	g_pixfmt_source = PIXFMT_SOURCE_FRAME_HEADER;
+
+	char* dmem = NULL;
+#if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
+	dmem = (char*)g_pixels_buf_recv_d;
+#endif
+	const int rc = tcpConnection.decode_frame(header, payload, dmem, (char*)g_pixels_buf,
+		g_renderengine_data.width, g_renderengine_data.height, (int)PIX_SIZE * 8);
+	g_frame_header = header;
+	if (rc == 2) {
+		// lost the temporal reference -> ask the server for a key frame with the next camera update
+		g_renderengine_data.stream.request_keyframe = 1;
+	}
+	else if (rc == 0) {
+		g_renderengine_data.stream.request_keyframe = 0;
+	}
+	return true;
+}
+
+// Client: legacy frame announced by renderengine_pixel_format
+static bool recv_announced_legacy(const renderengine_pixel_format& pf)
+{
+	if ((pf.pixel_bits != 8 && pf.pixel_bits != 16 && pf.pixel_bits != 32) ||
+		pf.encoding < RENDERENGINE_ENCODING_RAW || pf.encoding > RENDERENGINE_ENCODING_HDR_BLOCK ||
+		pf.width < 0 || pf.height < 0 || pf.width > RENDERENGINE_MAX_RESOLUTION || pf.height > RENDERENGINE_MAX_RESOLUTION) {
+		set_last_error("Invalid pixel format announced by the server (" + std::to_string(pf.pixel_bits) +
+			" bit, encoding " + std::to_string(pf.encoding) + ").");
+		tcpConnection.set_error();
+		return false;
 	}
 
+	// can this library decode the payload?
+	bool supported = pf.encoding == RENDERENGINE_ENCODING_RAW;
+#if defined(WITH_CLIENT_GPUJPEG)
+	supported = supported || pf.encoding == RENDERENGINE_ENCODING_GPUJPEG;
+#elif defined(WITH_CLIENT_HDR_BLOCK_CODEC)
+	supported = supported || pf.encoding == RENDERENGINE_ENCODING_HDR_BLOCK;
+#endif
+	if (!supported) {
+		set_last_error(std::string("The server sends ") + pixfmt_encoding_name(pf.encoding) +
+			" compressed frames, but this client library was built without it. Disable GPUJPEG on the server "
+			"or use a client library built with WITH_CLIENT_GPUJPEG.");
+		tcpConnection.set_error();
+		return false;
+	}
+
+	if (pf.width != g_renderengine_data.width || pf.height != g_renderengine_data.height) {
+		// frame of another size (should not happen in the lockstep protocol): drop it
+		size_t size = (size_t)pf.width * pf.height * 4 * (pf.pixel_bits / 8);
+		if (pf.encoding != RENDERENGINE_ENCODING_RAW) {
+			size_t compressed = 0;
+			tcpConnection.recv_data_data((char*)&compressed, sizeof(compressed));
+			size = compressed;
+		}
+		printf("recv_pixels_data: skipping a frame of %d x %d (expected %d x %d)\n",
+			pf.width, pf.height, g_renderengine_data.width, g_renderengine_data.height);
+		tcpConnection.discard(size);
+		return !tcpConnection.is_error();
+	}
+
+	const bool gpujpeg = pf.encoding != RENDERENGINE_ENCODING_RAW;
+	if (g_pixfmt_source != PIXFMT_SOURCE_ANNOUNCED || (size_t)pf.pixel_bits != PIX_SIZE * 8 || gpujpeg != USE_GPUJPEG) {
+		printf("Pixel format of the server: %d bit RGBA, %s%s\n", pf.pixel_bits, pixfmt_encoding_name(pf.encoding),
+			(!g_pixsize_auto && ((size_t)pf.pixel_bits != g_pixsize_manual * 8 || gpujpeg != g_gpujpeg_manual)) ?
+			" (differs from the client settings, using the format of the server)" : "");
+	}
+	USE_GPUJPEG = gpujpeg;
+	client_set_pix_size((size_t)pf.pixel_bits / 8);
+	g_pixfmt_source = PIXFMT_SOURCE_ANNOUNCED;
+
+	recv_legacy_payload();
+	return !tcpConnection.is_error();
+}
+
+// Client: legacy frame of a server that does not announce its pixel format (older library or
+// another implementation of the protocol). head: first 32 bytes of the frame (given back already).
+static bool recv_unannounced_legacy(const unsigned char* head)
+{
+	if (g_pixfmt_source == PIXFMT_SOURCE_NONE) {
+		if (!g_pixsize_auto) {
+			// original behavior: the settings of the client have to match the server
+			printf("The server does not announce its pixel format: using the client settings (%d bit%s)\n",
+				(int)g_pixsize_manual * 8, g_gpujpeg_manual ? ", GPUJPEG" : "");
+			USE_GPUJPEG = g_gpujpeg_manual;
+			client_set_pix_size(g_pixsize_manual);
+			g_pixfmt_source = PIXFMT_SOURCE_CLIENT;
+		}
+		else {
+			// Auto: a GPUJPEG frame starts with its size and the JPEG SOI marker, otherwise assume
+			// raw RGBA8 (e.g. hayStack) and verify after the frame that the server did not send more
+			unsigned long long size = 0;
+			memcpy(&size, head, sizeof(size));
+			const bool jpeg = size > 2 && size <= ((unsigned long long)g_renderengine_data.width * g_renderengine_data.height * 16 + 65536) &&
+				head[8] == 0xFF && head[9] == 0xD8;
+			if (jpeg) {
+#if defined(WITH_CLIENT_GPUJPEG)
+				USE_GPUJPEG = true;
+#else
+				set_last_error("The server sends GPUJPEG compressed frames (without announcing its pixel format), "
+					"but this client library was built without GPUJPEG.");
+				tcpConnection.set_error();
+				return false;
+#endif
+			}
+			else {
+				USE_GPUJPEG = false;
+				g_verify_legacy_guess = true;
+			}
+			printf("The server does not announce its pixel format (older server): assuming 8 bit RGBA, %s\n",
+				jpeg ? "GPUJPEG" : "raw");
+			client_set_pix_size(TCP_PIX_SIZE_U8);
+			g_pixfmt_source = PIXFMT_SOURCE_DETECTED;
+		}
+	}
+
+	recv_legacy_payload();
+	return !tcpConnection.is_error();
+}
+
+int recv_pixels_data()
+{
+	cuda_set_device();
+
+	// The first 32 bytes tell the frame apart: frame header (stream codecs), pixel format
+	// announcement (legacy codec, newer server) or the frame itself (legacy codec, older server).
+	unsigned char head[32];
+	tcpConnection.recv_data_data((char*)head, sizeof(head));
+	if (tcpConnection.is_error())
+		return 1;
+
+	int magic = 0, magic_check = 0;
+	memcpy(&magic, head, sizeof(int));
+	memcpy(&magic_check, head + sizeof(int), sizeof(int));
+
+	bool ok;
+	if (magic == RENDERENGINE_FRAME_MAGIC) {
+		renderengine_frame_header header;
+		memcpy(&header, head, sizeof(header));
+		ok = recv_frame_protocol(header);
+	}
+	else if (magic == RENDERENGINE_PIXFMT_MAGIC && magic_check == ~RENDERENGINE_PIXFMT_MAGIC) {
+		renderengine_pixel_format pf;
+		memcpy(&pf, head, sizeof(pf));
+		ok = recv_announced_legacy(pf);
+	}
+	else {
+		if (g_renderengine_data.stream.codec != RENDERENGINE_CODEC_LEGACY && g_pixfmt_source == PIXFMT_SOURCE_NONE)
+			printf("The server does not support the stream codec %d, it sends the legacy format\n", g_renderengine_data.stream.codec);
+		tcpConnection.unread((const char*)head, sizeof(head));
+		ok = recv_unannounced_legacy(head);
+	}
+	if (!ok || tcpConnection.is_error())
+		return 1;
+
 	tcpConnection.recv_data_data((char*)&g_hs_data_state, sizeof(BRaaSHPCDataState));
+	if (tcpConnection.is_error())
+		return 1;
+
+	if (g_verify_legacy_guess) {
+		// the server waits for the next camera now: more data means the frame was larger than assumed
+		g_verify_legacy_guess = false;
+		if (tcpConnection.wait_readable(500)) {
+			set_last_error("Pixel format mismatch: the server does not announce its pixel format (older server "
+				"library) and sends larger frames than 8 bit RGBA. Select the pixel size of the server "
+				"(e.g. 32 for float RGBA) instead of Auto in the add-on preferences.");
+			tcpConnection.set_error();
+			return 1;
+		}
+	}
 
 //#ifdef _WIN32
 	displayFPS(1, get_current_samples());
@@ -758,52 +962,121 @@ int recv_pixels_data()
 	return 0;
 }
 
+// Server: float/byte RGBA -> half RGBA for the frame protocol (it streams half4 pixels)
+static unsigned short float_to_half_bits(float value)
+{
+	// round to nearest even (F. Giesen, float_to_half_fast3_rtne)
+	const uint32_t f32infty = 255u << 23;
+	const uint32_t f16max = (127u + 16u) << 23;
+	const uint32_t denorm_magic_u = ((127u - 15u) + (23u - 10u) + 1u) << 23;
+	float denorm_magic;
+	memcpy(&denorm_magic, &denorm_magic_u, sizeof(float));
+
+	uint32_t u;
+	memcpy(&u, &value, sizeof(u));
+	const uint32_t sign = u & 0x80000000u;
+	u ^= sign;
+
+	unsigned short o;
+	if (u >= f16max) {
+		o = (u > f32infty) ? 0x7e00 : 0x7c00;  // NaN -> qNaN, Inf/overflow -> Inf
+	}
+	else if (u < (113u << 23)) {
+		// subnormal or zero: align the mantissa with a magic addition (rounds to nearest even)
+		float f;
+		memcpy(&f, &u, sizeof(f));
+		f += denorm_magic;
+		memcpy(&u, &f, sizeof(u));
+		o = (unsigned short)(u - denorm_magic_u);
+	}
+	else {
+		const uint32_t mant_odd = (u >> 13) & 1u;
+		u += ((uint32_t)(15 - 127) << 23) + 0xfffu;
+		u += mant_odd;
+		o = (unsigned short)(u >> 13);
+	}
+	return (unsigned short)(o | (sign >> 16));
+}
+
+static std::vector<unsigned short> g_half_frame;
+
+static char* frame_as_half(char* src)
+{
+	const size_t count = (size_t)g_renderengine_data.width * g_renderengine_data.height * 4;
+	const char* host = src;
+#if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
+	if (g_pixels_on_device) {
+		cuda_assert(gpuMemcpy(g_pixels_buf, src, count * PIX_SIZE, gpuMemcpyDeviceToHost));
+		host = (const char*)g_pixels_buf;
+	}
+#endif
+	g_half_frame.resize(count);
+	if (PIX_SIZE == TCP_PIX_SIZE_F32) {
+		const float* in = (const float*)host;
+		for (size_t i = 0; i < count; i++)
+			g_half_frame[i] = float_to_half_bits(in[i]);
+	}
+	else {  // TCP_PIX_SIZE_U8: same values as the RGBA8 texture of the legacy protocol (0..1)
+		unsigned short lut[256];
+		for (int i = 0; i < 256; i++)
+			lut[i] = float_to_half_bits(i / 255.0f);
+		const unsigned char* in = (const unsigned char*)host;
+		for (size_t i = 0; i < count; i++)
+			g_half_frame[i] = lut[in[i]];
+	}
+	return (char*)g_half_frame.data();
+}
+
 int send_pixels_data()
 {
 	cuda_set_device();
 
 	if (g_renderengine_data.stream.codec != RENDERENGINE_CODEC_LEGACY) {
-		// server side of the frame protocol: the frame (set_pixels) has to be half4 scene linear
-		if (PIX_SIZE != TCP_PIX_SIZE_U16)
-			printf("send_pixels_data: codec %d needs half4 pixels (set_pixsize(16))\n", g_renderengine_data.stream.codec);
+		// server side of the frame protocol: it streams half4 scene linear pixels, other pixel
+		// formats of the server (set_pixsize) are converted
 		char* src = g_pixels_on_device ? (char*)g_pixels_buf_recv_d : (char*)g_pixels_buf;
+		if (PIX_SIZE != TCP_PIX_SIZE_U16) {
+			static bool reported = false;
+			if (!reported) {
+				printf("send_pixels_data: converting %d bit pixels to half for the stream codec %d\n",
+					(int)PIX_SIZE * 8, g_renderengine_data.stream.codec);
+				reported = true;
+			}
+			src = frame_as_half(src);
+		}
 		tcpConnection.send_frame(g_renderengine_data.stream, src, g_renderengine_data.width, g_renderengine_data.height);
 	}
-	else if (USE_GPUJPEG) {
-
-		//#ifdef TCP_PIX_SIZE_F32
-		//	int format = 2;
-		//#elif defined(TCP_PIX_SIZE_U16)
-		//	int format = 1;
-		//#else //TCP_PIX_SIZE_U8
-		int format = 8;
-
-#ifdef WITH_CLIENT_HDR_BLOCK_CODEC
-		format = HDR_BLOCK_CODEC_FORMAT;
-#else
-		if (PIX_SIZE == TCP_PIX_SIZE_F32) {
-			format = 32;
-		}
-		else if (PIX_SIZE == TCP_PIX_SIZE_U16) {
-			format = 16;
-		}
-		else { //TCP_PIX_SIZE_U8
-			format = 8;
-		}
-#endif
-		tcpConnection.send_gpujpeg(
-			(char*)g_pixels_buf_recv_d, (char*)g_pixels_buf, g_renderengine_data.width, g_renderengine_data.height, format);
-	}
 	else {
-		//cuda_assert(cudaMemcpy(g_pixels_buf_recv_d, //g_pixels_buf_d,
-		//	g_pixels_buf,
-		//	g_renderengine_data.width * g_renderengine_data.height * PIX_SIZE * 4,
-		//	cudaMemcpyHostToDevice));  // cudaMemcpyDefault gpuMemcpyHostToDevice
+		if (g_renderengine_data.stream.protocol >= RENDERENGINE_PROTOCOL_PIXFMT) {
+			// the client understands the announcement: tell it what follows
+			renderengine_pixel_format pf;
+			pf.pixel_bits = get_pixsize();
+			pf.encoding = RENDERENGINE_ENCODING_RAW;
+			if (USE_GPUJPEG) {
+#ifdef WITH_CLIENT_HDR_BLOCK_CODEC
+				pf.encoding = RENDERENGINE_ENCODING_HDR_BLOCK;
+#else
+				pf.encoding = RENDERENGINE_ENCODING_GPUJPEG;
+#endif
+			}
+			pf.width = g_renderengine_data.width;
+			pf.height = g_renderengine_data.height;
+			tcpConnection.send_data_data((char*)&pf, sizeof(pf));
+		}
 
-		tcpConnection.send_data_data((char*)g_pixels_buf,
-			g_renderengine_data.width * g_renderengine_data.height * PIX_SIZE * 4 /*, false*/);
-
-		//current_samples = ((int*)g_pixels_buf)[0];
+		if (USE_GPUJPEG) {
+#ifdef WITH_CLIENT_HDR_BLOCK_CODEC
+			int format = HDR_BLOCK_CODEC_FORMAT;
+#else
+			int format = (int)PIX_SIZE * 8;
+#endif
+			tcpConnection.send_gpujpeg(
+				(char*)g_pixels_buf_recv_d, (char*)g_pixels_buf, g_renderengine_data.width, g_renderengine_data.height, format);
+		}
+		else {
+			tcpConnection.send_data_data((char*)g_pixels_buf,
+				(size_t)g_renderengine_data.width * g_renderengine_data.height * PIX_SIZE * 4 /*, false*/);
+		}
 	}
 
 	tcpConnection.send_data_data((char*)&g_hs_data_state, sizeof(BRaaSHPCDataState));
@@ -833,6 +1106,19 @@ int recv_cam_data()
 
 	int width = g_renderengine_data_recv.width;
 	int height = g_renderengine_data_recv.height;
+
+	// the resolution comes from the network and sizes the pixel buffers: ignore implausible values
+	// (negative or huge sizes would overflow the allocation size) and keep the previous state.
+	// 0 x 0 is valid: reset() sends a default renderengine_data.
+	if (width < 0 || height < 0 || width > RENDERENGINE_MAX_RESOLUTION || height > RENDERENGINE_MAX_RESOLUTION) {
+		printf("recv_cam_data: ignoring invalid resolution %d x %d\n", width, height);
+		return 0;
+	}
+
+	// the color management names are used as C strings by the renderer: always terminate them
+	g_renderengine_data_recv.stream.display[RENDERENGINE_STREAM_NAME_LEN - 1] = '\0';
+	g_renderengine_data_recv.stream.view[RENDERENGINE_STREAM_NAME_LEN - 1] = '\0';
+	g_renderengine_data_recv.stream.look[RENDERENGINE_STREAM_NAME_LEN - 1] = '\0';
 
 	//g_renderengine_data.width = width_old;
 	//g_renderengine_data.height = height_old;
@@ -917,6 +1203,12 @@ int get_pixsize()
 
 void set_pixsize(int ps)
 {
+	// 0 (Auto): the client follows the pixel format announced by the server (the buffers keep
+	// their current texel size until the first frame)
+	g_pixsize_auto = (ps == 0);
+	if (ps == 0)
+		return;
+
 #ifndef WITH_CLIENT_HDR_BLOCK_CODEC
 	if (ps == 8) {
 		PIX_SIZE = TCP_PIX_SIZE_U8;
@@ -932,6 +1224,7 @@ void set_pixsize(int ps)
 		PIX_SIZE = TCP_PIX_SIZE_U8;
 	}
 #endif
+	g_pixsize_manual = PIX_SIZE;
 }
 
 int is_gpujpeg() {
@@ -942,6 +1235,7 @@ int enable_gpujpeg(int enabled)
 {
 #if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC)
 	USE_GPUJPEG = (enabled != 0);
+	g_gpujpeg_manual = USE_GPUJPEG;
 	return 0;
 #else
 	printf("enable_gpujpeg: Not compiled with GPUJPEG support\n");
@@ -968,9 +1262,22 @@ void client_init(const char* server,
 	//g_renderengine_data.step_samples = step_samples;
 	//strcpy(g_renderengine_data.filename, filename);
 
+	// new connection: the pixel format is negotiated again with the first frame
+	g_pixfmt_source = PIXFMT_SOURCE_NONE;
+	g_verify_legacy_guess = false;
+	g_last_error.clear();
+	// (a previous connection may have switched the format: start from the settings of the client)
+	if (g_renderengine_data.stream.codec == RENDERENGINE_CODEC_LEGACY) {
+		if (!g_pixsize_auto)
+			PIX_SIZE = g_pixsize_manual;
+		USE_GPUJPEG = g_gpujpeg_manual;
+	}
+
 	//for (int i = 0; i < 3; i++)
 	{
 		tcpConnection.init_sockets_data(server, port, false);
+		if (tcpConnection.is_error())
+			set_last_error(std::string("Cannot connect to the server ") + (server ? server : "") + ":" + std::to_string(port) + ".");
 
 		//std::this_thread::sleep_for(std::chrono::seconds(1));
 
@@ -1235,6 +1542,12 @@ int set_stream_codec(int codec, int quality)
 		PIX_SIZE = TCP_PIX_SIZE_U16;
 	else if (codec == RENDERENGINE_CODEC_JPEG_DISPLAY)
 		PIX_SIZE = TCP_PIX_SIZE_U8;
+#ifdef WITH_CLIENT_HDR_BLOCK_CODEC
+	// set_pixsize() is a no-op with the HDR block codec, which always decodes half4: restore it
+	// when switching back to the legacy protocol (buffers must not stay sized for RGBA8)
+	else if (codec == RENDERENGINE_CODEC_LEGACY)
+		PIX_SIZE = TCP_PIX_SIZE_U16;
+#endif
 
 	return 0;
 }
@@ -1265,3 +1578,36 @@ unsigned long long get_last_frame_size()
 	return g_frame_header.payload_size;
 }
 
+//////////////////////////
+// Pixel format negotiation / build information
+
+int get_pixel_format_source()
+{
+	return g_pixfmt_source;
+}
+
+const char* get_last_error_message()
+{
+	return g_last_error.c_str();
+}
+
+int get_build_features()
+{
+	int features = RENDERENGINE_FEATURE_PIXFMT_NEGOTIATION;
+#ifdef WITH_CLIENT_EPOXY
+	features |= RENDERENGINE_FEATURE_OPENGL;
+#endif
+#ifdef WITH_CLIENT_GPUJPEG
+	features |= RENDERENGINE_FEATURE_GPUJPEG;
+#endif
+#ifdef WITH_CLIENT_LHC
+	features |= RENDERENGINE_FEATURE_LHC;
+#endif
+#ifdef WITH_CLIENT_HDR_BLOCK_CODEC
+	features |= RENDERENGINE_FEATURE_HDR_BLOCK;
+#endif
+#if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
+	features |= RENDERENGINE_FEATURE_GPU;
+#endif
+	return features;
+}

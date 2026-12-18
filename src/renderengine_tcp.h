@@ -102,6 +102,10 @@ protected:
 
 	char* frame_buffer(size_t size);
 
+	// bytes given back by unread(): consumed by the next recv_data_data() before the socket
+	std::string g_unread;
+	size_t g_unread_pos = 0;
+
 public:
 	TcpConnection();
 	virtual void write_data_kernelglobal(void* data, size_t size);
@@ -140,6 +144,23 @@ public:
 	// 2 if the temporal reference of the LHC codec was lost (request a key frame).
 	virtual int recv_frame(char* dmem, char* pixels, int width, int height, int pixel_bits,
 		renderengine_frame_header* header);
+
+	// recv_frame() in two steps, for a client that reads the header itself (renderengine.cpp):
+	// recv_frame_payload() validates the header and receives the payload into the staging buffer
+	// (returns NULL on a protocol error), decode_frame() decodes it (return codes of recv_frame()).
+	virtual char* recv_frame_payload(const renderengine_frame_header& header);
+	virtual int decode_frame(const renderengine_frame_header& header, char* payload,
+		char* dmem, char* pixels, int width, int height, int pixel_bits);
+
+	// Pixel format negotiation helpers (client side).
+	// Gives bytes back to the stream: the next recv_data_data() returns them first.
+	virtual void unread(const char* data, size_t size);
+	// Receives and drops size bytes (e.g. a frame of an unexpected size).
+	virtual void discard(size_t size);
+	// True if data arrives on the data socket within timeout_ms (or is waiting in unread()).
+	virtual bool wait_readable(int timeout_ms);
+	// Marks the connection as broken (e.g. after a protocol mismatch).
+	virtual void set_error() { g_connection_error = 1; }
 
 	// Server side color management for RENDERENGINE_CODEC_JPEG_DISPLAY (see display_transform.h).
 	virtual int set_display_lut(const float* lut, int size, float log2_min, float log2_max);

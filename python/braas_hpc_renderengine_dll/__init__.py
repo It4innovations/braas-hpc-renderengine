@@ -26,7 +26,7 @@ exposing rendering, network communication, camera operations, and statistics fun
 import os
 import sys
 import ctypes
-from ctypes import cdll, c_void_p, c_char_p, c_int32, c_uint32, c_float, c_bool, c_ulong, POINTER
+from ctypes import cdll, c_void_p, c_char_p, c_int32, c_uint32, c_float, c_bool, POINTER
 
 ####################################################################################################
 # Platform specific library loading
@@ -37,9 +37,13 @@ elif sys.platform == "darwin":
 else:  # Linux and other Unix-like systems
     _renderengine_dll_name = "libbraas_hpc_renderengine.so"
 
-# Load library
+# Load library (it has to be placed next to this file). A missing or incompatible library is
+# reported as ImportError so that callers can handle it like any other unavailable module.
 _renderengine_dll_name = os.path.join(os.path.dirname(__file__), _renderengine_dll_name)
-_renderengine_dll = cdll.LoadLibrary(_renderengine_dll_name)
+try:
+    _renderengine_dll = cdll.LoadLibrary(_renderengine_dll_name)
+except OSError as e:
+    raise ImportError(f"Cannot load the BRaaS-HPC render engine library '{_renderengine_dll_name}': {e}") from e
 
 ####################################################################################################
 # Function definitions for _renderengine_dll
@@ -110,8 +114,8 @@ _renderengine_dll.get_texture_id.restype = c_int32
 # Error handling
 _renderengine_dll.com_error.restype = c_int32
 
-# GPU Buffer access
-_renderengine_dll.get_gpu_buffer.restype = c_ulong
+# GPU Buffer access (a device pointer: 64 bit, c_ulong is only 32 bit on Windows)
+_renderengine_dll.get_gpu_buffer.restype = ctypes.c_ulonglong
 
 # Resolution operations
 _renderengine_dll.get_width.restype = c_int32
@@ -131,6 +135,30 @@ if _has_stream_api:
     _renderengine_dll.set_color_management.argtypes = [c_char_p, c_char_p, c_char_p, c_float, c_float]
     _renderengine_dll.is_display_referred.restype = c_int32
     _renderengine_dll.get_last_frame_size.restype = ctypes.c_ulonglong
+
+# Pixel format negotiation / build information (optional - older libraries do not export them)
+PIXSIZE_AUTO = 0  # set_pixsize(PIXSIZE_AUTO): follow the pixel format announced by the server
+
+# get_pixel_format_source()
+PIXFMT_SOURCE_NONE = 0          # no frame received yet
+PIXFMT_SOURCE_ANNOUNCED = 1     # announced by the server
+PIXFMT_SOURCE_FRAME_HEADER = 2  # frame protocol (stream codecs)
+PIXFMT_SOURCE_CLIENT = 3        # older server without announcement: settings of the client
+PIXFMT_SOURCE_DETECTED = 4      # older server without announcement: detected (Auto)
+
+# get_build_features()
+FEATURE_OPENGL = 1
+FEATURE_GPUJPEG = 2
+FEATURE_LHC = 4
+FEATURE_HDR_BLOCK = 8
+FEATURE_GPU = 16
+FEATURE_PIXFMT_NEGOTIATION = 32
+
+_has_negotiation_api = hasattr(_renderengine_dll, "get_build_features")
+if _has_negotiation_api:
+    _renderengine_dll.get_build_features.restype = c_int32
+    _renderengine_dll.get_pixel_format_source.restype = c_int32
+    _renderengine_dll.get_last_error_message.restype = c_char_p
 
 ####################################################################################################
 # Public API - Expose the DLL functions
@@ -202,27 +230,65 @@ get_width = _renderengine_dll.get_width
 get_height = _renderengine_dll.get_height
 
 # Stream codecs / color management
+# These wrappers also work with older libraries without the stream API (legacy protocol only).
 def has_stream_api():
+    """Return True if the loaded library supports the stream codecs (frame protocol)."""
     return _has_stream_api
 
 def set_stream_codec(codec, quality=0):
+    """Select the stream codec (CODEC_*) and its quality; call before client_init().
+
+    Returns 0 on success, -1 if the codec is not supported by the library.
+    """
     if not _has_stream_api:
         return -1 if codec != CODEC_LEGACY else 0
     return _renderengine_dll.set_stream_codec(int(codec), int(quality))
 
 def get_stream_codec():
+    """Return the selected stream codec (CODEC_LEGACY for older libraries)."""
     return _renderengine_dll.get_stream_codec() if _has_stream_api else CODEC_LEGACY
 
 def set_color_management(display, view, look, exposure, gamma):
+    """Pass Blender's scene color management to the server (used by CODEC_JPEG_DISPLAY)."""
     if _has_stream_api:
         _renderengine_dll.set_color_management(str(display).encode(), str(view).encode(), str(look).encode(),
                                                float(exposure), float(gamma))
 
 def is_display_referred():
+    """Return 1 if the last frame was already color managed by the server (draw it without OCIO)."""
     return _renderengine_dll.is_display_referred() if _has_stream_api else 0
 
 def get_last_frame_size():
+    """Return the payload size in bytes of the last received frame (0 if unknown)."""
     return _renderengine_dll.get_last_frame_size() if _has_stream_api else 0
+
+# Pixel format negotiation / build information
+# These wrappers also work with older libraries (no negotiation: the pixel size has to match the server).
+def has_pixel_format_negotiation():
+    """Return True if the library follows the pixel format announced by the server (set_pixsize(0) = Auto)."""
+    return _has_negotiation_api
+
+def get_build_features():
+    """Return the FEATURE_* bit mask of the library (estimated for older libraries)."""
+    if _has_negotiation_api:
+        return _renderengine_dll.get_build_features()
+    # older libraries: get_texture_id() is -1 when built without OpenGL (WITH_CLIENT_EPOXY=OFF)
+    return FEATURE_OPENGL if _renderengine_dll.get_texture_id() != -1 else 0
+
+def has_opengl():
+    """Return True if the library can draw the frames (draw_texture) - built with WITH_CLIENT_EPOXY."""
+    return (get_build_features() & FEATURE_OPENGL) != 0
+
+def get_pixel_format_source():
+    """Return where the pixel format of the current connection comes from (PIXFMT_SOURCE_*)."""
+    return _renderengine_dll.get_pixel_format_source() if _has_negotiation_api else PIXFMT_SOURCE_CLIENT
+
+def get_last_error_message():
+    """Return the last connection/protocol error as a message for the user ("" = none)."""
+    if not _has_negotiation_api:
+        return ""
+    message = _renderengine_dll.get_last_error_message()
+    return message.decode("utf-8", "replace") if message else ""
 
 ####################################################################################################
 # Module exports
@@ -288,5 +354,23 @@ __all__ = [
     'set_color_management',
     'is_display_referred',
     'get_last_frame_size',
+    # Pixel format negotiation / build information
+    'PIXSIZE_AUTO',
+    'PIXFMT_SOURCE_NONE',
+    'PIXFMT_SOURCE_ANNOUNCED',
+    'PIXFMT_SOURCE_FRAME_HEADER',
+    'PIXFMT_SOURCE_CLIENT',
+    'PIXFMT_SOURCE_DETECTED',
+    'FEATURE_OPENGL',
+    'FEATURE_GPUJPEG',
+    'FEATURE_LHC',
+    'FEATURE_HDR_BLOCK',
+    'FEATURE_GPU',
+    'FEATURE_PIXFMT_NEGOTIATION',
+    'has_pixel_format_negotiation',
+    'get_build_features',
+    'has_opengl',
+    'get_pixel_format_source',
+    'get_last_error_message',
 ]
 

@@ -585,7 +585,22 @@ int HalfCodec::decode(const uint8_t* data, size_t size, void* rgba_half_out, int
 			return 1;
 		}
 
-		if (!ensure(&m_d_stream, &m_d_stream_cap, expected, false))
+		// The stream comes from the network: the kernel trusts the tile offsets and the bit widths
+		// in the row headers, so check that every tile starts inside the payload and pad the device
+		// copy by the largest possible tile (row headers + 4 channels x 31 bit planes per row).
+		// A corrupted tile then decodes garbage but never reads outside the allocation.
+		const size_t max_tile_words = LHC_TILE + (size_t)LHC_TILE * 4 * 31;
+		const uint8_t* h_offsets = data + sizeof(LhcHeader);
+		for (int t = 0; t < num_tiles; t++) {
+			uint32_t offset;
+			memcpy(&offset, h_offsets + (size_t)t * 4, sizeof(offset));
+			if (offset > h.payload_words) {
+				fprintf(stderr, "HalfCodec::decode: corrupted stream (tile offset)\n");
+				return 1;
+			}
+		}
+
+		if (!ensure(&m_d_stream, &m_d_stream_cap, expected + max_tile_words * 4, false))
 			return 1;
 		LHC_CHECK(cudaMemcpyAsync(m_d_stream, data, expected, cudaMemcpyHostToDevice, stream));
 

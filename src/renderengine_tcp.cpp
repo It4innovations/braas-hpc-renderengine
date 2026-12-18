@@ -47,11 +47,12 @@
 
 #ifdef _WIN32
 #	define CHECK_CONN_ERROR { \
-	if(g_connection_error != 0) \
+	if(g_connection_error != 0) { \
 		printf("ConnError(%s): %s:%d %d\n", __FUNCTION__, __FILE__, __LINE__, g_connection_error); \
 		int wsaError = WSAGetLastError(); \
-		printf("send() failed with error: %d (WSAECONNRESET=%d, WSAENOTCONN=%d, WSAECONNABORTED=%d)\n", \
+		printf("socket error: %d (WSAECONNRESET=%d, WSAENOTCONN=%d, WSAECONNABORTED=%d)\n", \
 			wsaError, WSAECONNRESET, WSAENOTCONN, WSAECONNABORTED); \
+	} \
 	}
 #else
 #	define CHECK_CONN_ERROR { \
@@ -64,8 +65,14 @@
 #  define TCP_WIN_SIZE_SEND (32L * 1024L * 1024L)
 #  define TCP_WIN_SIZE_RECV (32L * 1024L * 1024L)
 
-#  define TCP_BLK_SIZE (1L * 1024L * 1024L * 1024L
+#  define TCP_BLK_SIZE (1L * 1024L * 1024L * 1024L)
 #  define TCP_MAX_SIZE (128L * 1024L * 1024L)
+
+// Upper bound for a frame payload announced by the peer (frame header / compressed frame size).
+// Sizes received over the network are never trusted: a larger value is treated as a protocol
+// error instead of being used for an allocation or a receive into a fixed size buffer.
+// 4 GiB is far above any viewport frame (16k x 16k half4 = 2 GiB).
+#  define RENDERENGINE_MAX_PAYLOAD_SIZE ((size_t)4 * 1024 * 1024 * 1024)
 
 
 #ifdef _WIN32
@@ -270,6 +277,9 @@ bool TcpConnection::server_create(int port,
 		memset(&client_sock, 0, sizeof(client_sock));
 		server_sock.sin_family = AF_INET;
 		server_sock.sin_port = htons(port);
+		// listens on all interfaces: the client usually reaches the render node through an SSH
+		// tunnel that ends on another host (login node), so loopback only would not work there.
+		// The protocol has no authentication - keep the port closed to untrusted networks.
 		server_sock.sin_addr.s_addr = INADDR_ANY;
 
 		int err_bind = bind(server_id, (sockaddr*)&server_sock, sizeof(server_sock));
@@ -841,6 +851,20 @@ void TcpConnection::recv_data_data(char* data, size_t size, char ack_enabled)
 		return;
 
 	size_t sended_size = 0;
+
+	// bytes given back by unread() come first
+	if (g_unread_pos < g_unread.size()) {
+		size_t n = g_unread.size() - g_unread_pos;
+		if (n > size)
+			n = size;
+		memcpy(data, g_unread.data() + g_unread_pos, n);
+		g_unread_pos += n;
+		if (g_unread_pos >= g_unread.size()) {
+			g_unread.clear();
+			g_unread_pos = 0;
+		}
+		sended_size = n;
+	}
 
 	while (sended_size != size) {
 		size_t size_to_send = size - sended_size;
@@ -1453,6 +1477,14 @@ int TcpConnection::hdr_codec_decode(int width,
 		return 1;
 	}
 
+	// the decoder reads a fixed number of blocks for width x height - a shorter (corrupted or
+	// mismatched) frame would make it read past the end of the device buffer
+	if (compressed_size < compressed_size_bytes(width, height, profile)) {
+		printf("hdr_codec_decode: frame too small (%zu < %zu bytes), skipping\n",
+			compressed_size, compressed_size_bytes(width, height, profile));
+		return 1;
+	}
+
 	// Allocate compressed buffer if needed
 	if (g_hdr_compressed_buffer == NULL || g_hdr_compressed_buffer_size < compressed_size) {
 		if (g_hdr_compressed_buffer != NULL) {
@@ -1568,45 +1600,42 @@ void TcpConnection::send_gpujpeg(char* dmem, char* pixels, int width, int height
 
 void TcpConnection::recv_gpujpeg(char* dmem, char* pixels, int width, int height, int format)
 {
-#ifdef WITH_CLIENT_GPUJPEG
+#if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC)
+	// pixels is the client's host frame buffer (width * height * 4 channels): with GPUJPEG the
+	// channel size follows the format (8/16/32 bit), the HDR block codec always uses half floats.
+	// The compressed size comes from the peer: receive into pixels only if it fits, otherwise into
+	// the growable staging buffer, and reject implausible sizes (no overflow of the pixel buffer).
+#  ifdef WITH_CLIENT_GPUJPEG
+	const size_t capacity = (size_t)width * height * 4 * (format / 8);
+#  else
+	const size_t capacity = (size_t)width * height * 8;
+#  endif
 	size_t frame_size = 0;
-	//double t0 = omp_get_wtime();
 	recv_data_data((char*)&frame_size, sizeof(frame_size));
-	recv_data_data((char*)pixels, frame_size);
+	if (is_error())
+		return;
+
+	char* compressed = pixels;
+	if (frame_size > capacity)
+		compressed = (frame_size <= RENDERENGINE_MAX_PAYLOAD_SIZE) ? frame_buffer(frame_size) : NULL;
+	if (compressed == NULL) {
+		printf("recv_gpujpeg: invalid compressed frame size %zu\n", frame_size);
+		g_connection_error = 1;
+		return;
+	}
+#endif
+
+#ifdef WITH_CLIENT_GPUJPEG
+	//double t0 = omp_get_wtime();
+	recv_data_data(compressed, frame_size);
 	//double t1 = omp_get_wtime();
-	gpujpeg_decode(width, height, format, (uint8_t*)dmem, (uint8_t*)pixels, frame_size);
+	gpujpeg_decode(width, height, format, (uint8_t*)dmem, (uint8_t*)compressed, frame_size);
 	//double t2 = omp_get_wtime();
 	// printf("recv_gpujpeg: %f, %f\n", t1 - t0, t2 - t1);
 #elif defined(WITH_CLIENT_HDR_BLOCK_CODEC)
-	// HDR block codec path
-	size_t frame_size = 0;
-	recv_data_data((char*)&frame_size, sizeof(frame_size));
-	
-	// Allocate host buffer for receiving compressed data
-	//void* h_compressed = malloc(frame_size);
-	//if (h_compressed == NULL) {
-	//	printf("recv_gpujpeg: malloc failed for %zu bytes\n", frame_size);
-	//	return;
-	//}
-	
-	// Receive compressed data over TCP
-	recv_data_data((char*)pixels, frame_size);
-	
-	// Allocate device buffer for compressed data if needed
-	//void* d_compressed = NULL;
-	//cudaError_t err = cudaMalloc(&d_compressed, frame_size);
-	//if (err != cudaSuccess) {
-	//	printf("recv_gpujpeg: cudaMalloc failed: %s\n", cudaGetErrorString(err));
-	//	//free(h_compressed);
-	//	return;
-	//}
-	
-	
-	// Decode the compressed data
-	hdr_codec_decode(width, height, format, (uint8_t*)dmem, (uint8_t*)pixels, frame_size);
-	
-	//cudaFree(d_compressed);
-	//free(h_compressed);
+	// HDR block codec path: receive the compressed blocks over TCP and decode them on the GPU
+	recv_data_data(compressed, frame_size);
+	hdr_codec_decode(width, height, format, (uint8_t*)dmem, (uint8_t*)compressed, frame_size);
 #endif
 }
 
@@ -1660,6 +1689,9 @@ char* TcpConnection::frame_buffer(size_t size)
 
 void TcpConnection::reset_stream()
 {
+	g_unread.clear();
+	g_unread_pos = 0;
+
 #ifdef WITH_CLIENT_LHC
 	if (g_lhc_encoder)
 		((HalfCodec*)g_lhc_encoder)->reset();
@@ -1774,33 +1806,37 @@ int TcpConnection::send_frame(const renderengine_stream_settings& settings, char
 	return header.codec;
 }
 
-int TcpConnection::recv_frame(char* dmem, char* pixels, int width, int height, int pixel_bits,
-	renderengine_frame_header* out_header)
+char* TcpConnection::recv_frame_payload(const renderengine_frame_header& header)
 {
-	renderengine_frame_header header;
-	recv_data_data((char*)&header, sizeof(header));
-	if (is_error())
-		return 1;
-
 	if (header.magic != RENDERENGINE_FRAME_MAGIC) {
 		printf("recv_frame: wrong frame magic 0x%08x - protocol mismatch between client and server\n", header.magic);
 		g_connection_error = 1;
-		return 1;
+		return NULL;
+	}
+
+	// untrusted size: bound it before allocating/receiving (also avoids a size overflow in frame_buffer)
+	if (header.payload_size > RENDERENGINE_MAX_PAYLOAD_SIZE) {
+		printf("recv_frame: invalid payload size %llu\n", header.payload_size);
+		g_connection_error = 1;
+		return NULL;
 	}
 
 	char* buf = frame_buffer((size_t)header.payload_size);
 	if (buf == NULL) {
 		printf("recv_frame: cannot allocate %llu bytes\n", header.payload_size);
 		g_connection_error = 1;
-		return 1;
+		return NULL;
 	}
 	recv_data_data(buf, (size_t)header.payload_size);
 	if (is_error())
-		return 1;
+		return NULL;
 
-	if (out_header)
-		*out_header = header;
+	return buf;
+}
 
+int TcpConnection::decode_frame(const renderengine_frame_header& header, char* buf,
+	char* dmem, char* pixels, int width, int height, int pixel_bits)
+{
 	if (header.width != width || header.height != height || header.pixel_bits != pixel_bits) {
 		// e.g. the viewport was resized meanwhile - the next frame will match
 		printf("recv_frame: skipping frame %dx%d/%d bit (expected %dx%d/%d bit)\n",
@@ -1851,6 +1887,62 @@ int TcpConnection::recv_frame(char* dmem, char* pixels, int width, int height, i
 	}
 }
 
+int TcpConnection::recv_frame(char* dmem, char* pixels, int width, int height, int pixel_bits,
+	renderengine_frame_header* out_header)
+{
+	renderengine_frame_header header;
+	recv_data_data((char*)&header, sizeof(header));
+	if (is_error())
+		return 1;
+
+	char* buf = recv_frame_payload(header);
+	if (buf == NULL)
+		return 1;
+
+	if (out_header)
+		*out_header = header;
+
+	return decode_frame(header, buf, dmem, pixels, width, height, pixel_bits);
+}
+
+void TcpConnection::unread(const char* data, size_t size)
+{
+	// keep the bytes that were not consumed yet behind the new ones
+	std::string rest = g_unread.substr(g_unread_pos);
+	g_unread.assign(data, size);
+	g_unread += rest;
+	g_unread_pos = 0;
+}
+
+void TcpConnection::discard(size_t size)
+{
+	char tmp[65536];
+	while (size > 0 && !is_error()) {
+		const size_t n = size < sizeof(tmp) ? size : sizeof(tmp);
+		recv_data_data(tmp, n);
+		size -= n;
+	}
+}
+
+bool TcpConnection::wait_readable(int timeout_ms)
+{
+	if (g_unread_pos < g_unread.size())
+		return true;
+
+	init_port();
+	const int id = g_client_id_data[g_port_offset];
+	if (id == -1 || is_error())
+		return false;
+
+	fd_set readfds;
+	FD_ZERO(&readfds);
+	FD_SET(id, &readfds);
+	timeval tv;
+	tv.tv_sec = timeout_ms / 1000;
+	tv.tv_usec = (timeout_ms % 1000) * 1000;
+	return select(id + 1, &readfds, NULL, NULL, &tv) > 0;
+}
+
 void TcpConnection::set_port_offset(int offset)
 {
 	init_port();
@@ -1876,7 +1968,8 @@ void TcpConnection::save_bmp(
 
 	char filename[1024];
 
-	sprintf(filename, "%s_%d_pixels.bmp", fn, step);
+	// the prefix comes from the environment: bound the write
+	snprintf(filename, sizeof(filename), "%s_%d_pixels.bmp", fn, step);
 
 	int extrabytes = 4 - ((width * 3) % 4);
 	if (extrabytes == 4)
@@ -1900,6 +1993,10 @@ void TcpConnection::save_bmp(
 	headers[12] = 0;
 
 	FILE* outfile = fopen(filename, "wb+");
+	if (outfile == NULL) {
+		printf("cannot open %s\n", filename);
+		return;
+	}
 
 	fprintf(outfile, "BM");
 

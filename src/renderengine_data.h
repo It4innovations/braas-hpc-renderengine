@@ -58,13 +58,21 @@ struct alignas(16) renderengine_cam {
 
 #define RENDERENGINE_STREAM_NAME_LEN 64
 
+// Pixel format negotiation of the legacy codec (renderengine_stream_settings::protocol).
+// A client that sets protocol >= RENDERENGINE_PROTOCOL_PIXFMT gets a renderengine_pixel_format in
+// front of every legacy frame, so it can follow the pixel format of the server (set_pixsize /
+// enable_gpujpeg on the server side) instead of relying on matching settings on both sides.
+// Older clients send 0 here (it was padding) and get the original wire format.
+#define RENDERENGINE_PROTOCOL_LEGACY 0
+#define RENDERENGINE_PROTOCOL_PIXFMT 1
+
 // Sent by the client with every camera update. Not part of the camera change detection on the
 // server (changing e.g. the exposure must not restart the accumulation).
 struct alignas(16) renderengine_stream_settings {
 	int codec = RENDERENGINE_CODEC_LEGACY;
 	int quality = 0;           // LHC: mantissa bits 1..10 (10 = lossless), JPEG: 1..100, 0 = default
 	int request_keyframe = 0;  // client lost the temporal reference of the LHC codec
-	int _pad0 = 0;
+	int protocol = RENDERENGINE_PROTOCOL_PIXFMT;  // RENDERENGINE_PROTOCOL_* understood by the client
 
 	// Blender scene color management (used by RENDERENGINE_CODEC_JPEG_DISPLAY)
 	float exposure = 0.0f;
@@ -101,6 +109,27 @@ struct alignas(16) renderengine_frame_header {
 	unsigned long long payload_size = 0;  // bytes following the header
 	int pixel_bits = 16;                  // decoded texel channel size: 8 (RGBA8) or 16 (RGBA half)
 	int display_referred = 0;             // 1: already color managed, the client must not apply OCIO
+};
+
+#define RENDERENGINE_PIXFMT_MAGIC 0x544D4650  // "PFMT"
+
+// renderengine_pixel_format::encoding - payload of a legacy frame
+#define RENDERENGINE_ENCODING_RAW 0        // width * height * 4 channels * pixel_bits / 8 bytes
+#define RENDERENGINE_ENCODING_GPUJPEG 1    // size_t size + GPUJPEG stream (decoded to pixel_bits)
+#define RENDERENGINE_ENCODING_HDR_BLOCK 2  // size_t size + HDR block codec stream (half4)
+
+// Sent by the server in front of every legacy frame when the client announced
+// RENDERENGINE_PROTOCOL_PIXFMT. Same size as renderengine_frame_header: the client reads 32 bytes
+// and tells the frame header, this announcement and an older server (no header) apart by the magic.
+struct alignas(16) renderengine_pixel_format {
+	int magic = RENDERENGINE_PIXFMT_MAGIC;
+	int magic_check = ~RENDERENGINE_PIXFMT_MAGIC;  // makes a match with raw pixel data impossible in practice
+	int version = RENDERENGINE_PROTOCOL_PIXFMT;
+	int pixel_bits = 8;                            // channel size: 8 (RGBA8), 16 (RGBA half), 32 (RGBA float)
+	int encoding = RENDERENGINE_ENCODING_RAW;
+	int width = 0;
+	int height = 0;
+	int _pad = 0;
 };
 
 //typedef struct BRaaSHPCDataRender {

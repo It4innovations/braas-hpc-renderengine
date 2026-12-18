@@ -34,6 +34,14 @@
 #	define BRAAS_HPC_EXPORT_STD
 #endif
 
+// get_build_features()
+#define RENDERENGINE_FEATURE_OPENGL 1                  // WITH_CLIENT_EPOXY: draw_texture() works
+#define RENDERENGINE_FEATURE_GPUJPEG 2                 // WITH_CLIENT_GPUJPEG
+#define RENDERENGINE_FEATURE_LHC 4                     // WITH_CLIENT_LHC
+#define RENDERENGINE_FEATURE_HDR_BLOCK 8               // WITH_CLIENT_HDR_BLOCK_CODEC
+#define RENDERENGINE_FEATURE_GPU 16                    // CUDA/HIP buffers
+#define RENDERENGINE_FEATURE_PIXFMT_NEGOTIATION 32     // renderengine_pixel_format
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -55,6 +63,7 @@ extern "C"
 
 	BRAAS_HPC_EXPORT_DLL void BRAAS_HPC_EXPORT_STD set_timestep(int timestep);
 
+	// 8, 16 or 32 bit RGBA channels; 0 = Auto (client: follow the server, see get_pixel_format_source())
 	BRAAS_HPC_EXPORT_DLL void BRAAS_HPC_EXPORT_STD set_pixsize(int ps);
 	BRAAS_HPC_EXPORT_DLL int BRAAS_HPC_EXPORT_STD get_pixsize();
 	BRAAS_HPC_EXPORT_DLL int BRAAS_HPC_EXPORT_STD enable_gpujpeg(int enabled);
@@ -142,7 +151,21 @@ extern "C"
 
 	// Compressed size of the last received frame in bytes (non-legacy codecs).
 	BRAAS_HPC_EXPORT_DLL unsigned long long BRAAS_HPC_EXPORT_STD get_last_frame_size();
-	
+
+	// Pixel format negotiation (client). set_pixsize(0) = Auto: follow the pixel format the server
+	// announces in front of every frame (renderengine_pixel_format). With 8/16/32 the client still
+	// follows a server that announces its format; the setting is used for older servers only.
+	// Where the pixel format of the current connection comes from:
+	// 0 = no frame yet, 1 = announced by the server, 2 = frame header (stream codecs),
+	// 3 = older server, settings of the client, 4 = older server, detected (Auto).
+	BRAAS_HPC_EXPORT_DLL int BRAAS_HPC_EXPORT_STD get_pixel_format_source();
+
+	// Last connection/protocol error as a message for the user ("" = none).
+	BRAAS_HPC_EXPORT_DLL const char* BRAAS_HPC_EXPORT_STD get_last_error_message();
+
+	// Compile time features of the library (RENDERENGINE_FEATURE_* bit mask).
+	BRAAS_HPC_EXPORT_DLL int BRAAS_HPC_EXPORT_STD get_build_features();
+
 
 #ifdef __cplusplus
 }

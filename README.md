@@ -58,16 +58,17 @@ Server (Renderer)                    Client (Viewer)
 ### Required
 
 - **CMake** 3.20 or higher
-- **C++17** compatible compiler
-  - Windows: Visual Studio 2019 or newer
-  - Linux: GCC 7+ or Clang 5+
-  - macOS: Xcode 10+
-- **Python 3.11+** (for Python bindings)
+- **C++20** compatible compiler
+  - Windows: Visual Studio 2022 (or 2019 16.11+)
+  - Linux: GCC 10+ or Clang 12+
+  - macOS: Xcode 13+
+- **Python 3** with `ctypes` (for the Python bindings; Blender 5.2+ bundles Python 3.13)
 
 ### Optional
 
-- **CUDA Toolkit** 11.0+ (optional)
-- **Epoxy** library (for OpenGL texture rendering)
+- **CUDA Toolkit** 11.0+ (GPUJPEG with the CUDA backend, HDR block codec, LHC codec)
+- **ROCm/HIP** or **SYCL** (GPUJPEG with the HIP or SYCL backend)
+- **Epoxy** library (for OpenGL texture rendering, required by the Blender add-on)
 - **OpenGL** 3.3+ (for texture operations)
 
 ## Building from Source
@@ -85,7 +86,15 @@ The build system provides several configuration options:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `WITH_CLIENT_EPOXY` | OFF | Enable Epoxy/OpenGL support |
+| `WITH_CLIENT_EPOXY` | OFF | Enable Epoxy/OpenGL support (needs `EPOXY_INCLUDE_DIR` and `EPOXY_LIBRARIES`) |
+| `WITH_CLIENT_GPUJPEG` | OFF | Enable GPUJPEG compression (builds the `submodules/braas-hpc-gpujpeg` submodule) |
+| `GPUJPEG_USE_HIP` | OFF | Build GPUJPEG with the HIP backend (AMD GPUs, `ROCM_PATH`) |
+| `GPUJPEG_USE_SYCL` | OFF | Build GPUJPEG with the SYCL backend (Intel/other GPUs) |
+| `WITH_CLIENT_LHC` | ON with CUDA GPUJPEG, else OFF | LHC linear half codec and server side color management (CUDA only) |
+| `WITH_LHC_TESTS` | OFF | Build the `test_half_codec` round-trip test/benchmark |
+| `WITH_CLIENT_HDR_BLOCK_CODEC` | OFF | Enable the HDR block codec (CUDA) |
+
+Without any option the library is built for the CPU only (raw pixels, no compression).
 
 ### 3. Build on Windows
 
@@ -135,7 +144,7 @@ After building, you'll find:
   - Windows: `braas_hpc_renderengine.dll`
   - Linux: `libbraas_hpc_renderengine.so`
   - macOS: `libbraas_hpc_renderengine.dylib`
-- **Headers**: `renderengine_api.h`, `renderengine_data.h`, `renderengine_tcp.h`
+- **Headers** (installed): `renderengine_api.h`, `renderengine_data.h`
 - **Python Module**: `python/braas_hpc_renderengine_dll/`
 
 ## Installation
@@ -154,24 +163,26 @@ cmake --install build --prefix "C:\Program Files\braas_hpc_renderengine"
 
 ### Python Package Installation
 
-To use the Python bindings, you need to place the shared library in the Python module directory:
+To use the Python bindings, you need to place the shared library in the Python module directory
+(the wrapper loads it from its own directory):
 
 ```bash
 # Copy the built library to the Python module
-cp build/src/braas_hpc_renderengine.dll python/braas_hpc_renderengine_dll/  # Windows
+cp build/src/Release/braas_hpc_renderengine.dll python/braas_hpc_renderengine_dll/  # Windows (Visual Studio generator)
 cp build/src/libbraas_hpc_renderengine.so python/braas_hpc_renderengine_dll/  # Linux
 cp build/src/libbraas_hpc_renderengine.dylib python/braas_hpc_renderengine_dll/  # macOS
-
-# Install Python module
-cd python
-pip install -e .
 ```
 
-Or add the Python module to your PYTHONPATH:
+Then add the Python module to your PYTHONPATH:
 
 ```bash
 export PYTHONPATH=/path/to/braas-hpc-renderengine/python:$PYTHONPATH
 ```
+
+For the Blender add-on ([braas-hpc-renderengine-addon](https://github.com/It4innovations/braas-hpc-renderengine-addon)),
+the whole `braas_hpc_renderengine_dll` folder (including the library and, with GPUJPEG, `gpujpeg.dll`/`libgpujpeg.so`)
+goes into the add-on folder `braas_hpc_renderengine/`: `make_release.py` of the add-on repository builds the release
+zip this way. The library of the add-on needs `WITH_CLIENT_EPOXY=ON` (OpenGL), otherwise the viewport stays black. If the library cannot be loaded, the wrapper raises `ImportError`.
 
 ## Usage
 
@@ -350,8 +361,34 @@ finally:
 | `recv_pixels_data()` | Receive pixel data from network |
 | `resize(width, height)` | Resize buffers |
 | `set_resolution(width, height)` | Set resolution |
-| `set_pixsize(size)` | Set pixel size (1=U8, 2=U16, 4=F32) |
-| `get_pixsize()` | Get current pixel size |
+| `set_pixsize(size)` | Set bits per channel (8=U8, 16=half float, 32=F32); client: 0 = Auto (follow the server) |
+| `get_pixsize()` | Get current bits per channel (client: the format negotiated with the server) |
+
+### Pixel Format Negotiation
+
+With the legacy codec the server decides the pixel format (`set_pixsize` / `enable_gpujpeg` before
+`server_init`); the client does not have to match it:
+
+1. The client announces in every camera update that it understands the announcement
+   (`renderengine_data.stream.protocol = RENDERENGINE_PROTOCOL_PIXFMT`; this was padding, older clients send 0).
+2. The server then sends a 32 byte `renderengine_pixel_format` (magic `PFMT`, pixel bits 8/16/32, encoding
+   raw/GPUJPEG/HDR block, width, height) in front of every legacy frame. Older clients get the original wire format.
+3. The client reads the first 32 bytes of every frame and tells apart a frame header (`FRAM`, stream codecs),
+   the announcement (`PFMT`), or neither (older server: the bytes are given back to the stream). It reallocates
+   its buffers for the announced format (the GL texture follows in `draw_texture()`), whatever `set_pixsize` says.
+4. Older servers without the announcement: with `set_pixsize(8/16/32)` the client uses its settings (original
+   behavior). With `set_pixsize(0)` (Auto) it detects GPUJPEG (size + JPEG SOI marker) or assumes raw RGBA8 and
+   checks after the first frame that no more data arrived; a larger frame (e.g. float pixels) stops the
+   connection with an error message instead of showing garbage.
+
+The stream codecs follow the `pixel_bits` of the frame header too (e.g. a server falling back from JPEG to raw
+half), and a server whose pixels are not half floats (`set_pixsize(8)`/`(32)`) converts them for the stream codecs.
+
+| Function | Description |
+|----------|-------------|
+| `get_pixel_format_source()` | 0 no frame yet, 1 announced, 2 frame header, 3 older server: client settings, 4 older server: detected |
+| `get_last_error_message()` | Last connection/protocol error as a message for the user ("" = none) |
+| `get_build_features()` | Bit mask: 1 OpenGL (`WITH_CLIENT_EPOXY`), 2 GPUJPEG, 4 LHC, 8 HDR block codec, 16 GPU buffers, 32 negotiation |
 
 ### Stream Codecs
 
@@ -412,7 +449,11 @@ The library can be integrated into Blender as a render engine addon:
 1. Import the Python module in your Blender addon
 2. Use `client_init()` to connect to a remote HPC render server
 3. Implement `RenderEngine` class methods to send camera data and receive pixels
-4. Display received pixels using Blender's `RenderResult` API
+4. Display received pixels in the viewport (`view_draw`): with `WITH_CLIENT_EPOXY` the library uploads the frame
+   into an OpenGL texture that `draw_texture()` binds. This needs Blender's OpenGL GPU backend
+   (Blender 5.3 uses Vulkan by default: *Preferences > System > Display Graphics > Backend: OpenGL*, or start Blender with `--gpu-backend opengl`)
+
+The ready-made add-on is [braas-hpc-renderengine-addon](https://github.com/It4innovations/braas-hpc-renderengine-addon) (Blender 5.2+).
 
 **Example Blender Integration Flow:**
 ```
@@ -455,44 +496,56 @@ This enables direct rendering to OpenGL windows without CPU memory copies.
 
 ### Port Configuration
 
-Default ports:
-- **Camera Data**: 7000 (can be configured)
-- **Pixel Data**: 7001 (can be configured)
+`client_init()`/`server_init()` use a single TCP connection (the data socket) for both the camera
+data and the pixels; its port is the `port` argument. Defaults used when a port is 0:
+- **Data (camera + pixels)**: 7000
+- **Camera socket** (only used by `init_sockets_cam`): 7001
+
+These are only the library fallbacks. The Blender add-ons always pass the port explicitly: the BRaaS-HPC RenderEngine add-on (**Server** panel, **Port**, default 8000) on the client, and BRaaS-HPC-Interactive starts the server on the same port.
 
 ### Environment Variables
 
-You can override default settings using environment variables:
+You can override default settings using environment variables (used when the corresponding argument is empty/0):
 
 ```bash
 # Server name
-export SOCKET_SERVER_NAME_CAM=192.168.1.100
-export SOCKET_SERVER_NAME_DATA=192.168.1.100
+export SOCKET_SERVER_NAME_CAM=render-node.example.org
+export SOCKET_SERVER_NAME_DATA=render-node.example.org
 
 # Port numbers
-export SOCKET_SERVER_PORT_CAM=7000
-export SOCKET_SERVER_PORT_DATA=7001
+export SOCKET_SERVER_PORT_CAM=7001
+export SOCKET_SERVER_PORT_DATA=7000
 ```
+
+### Security
+
+The protocol is neither authenticated nor encrypted, and the server listens on all network interfaces.
+Do not expose the ports to untrusted networks: on HPC clusters connect through an SSH tunnel
+(e.g. `ssh -L 7000:<compute-node>:7000 <login-node>`) and keep the ports closed in the firewall otherwise.
+Sizes received from the peer (resolution, frame and payload sizes) are validated before they are used.
 
 ### Firewall Configuration
 
-Ensure your firewall allows TCP connections on the configured ports:
+Ensure your firewall allows TCP connections on the configured ports only from trusted hosts
+(or use an SSH tunnel, see above):
 
 **Linux (ufw):**
 ```bash
-sudo ufw allow 7000/tcp
-sudo ufw allow 7001/tcp
+sudo ufw allow from <client-ip> to any port 7000 proto tcp
+sudo ufw allow from <client-ip> to any port 7001 proto tcp
 ```
 
 **Windows (PowerShell as Administrator):**
 ```powershell
-New-NetFirewallRule -DisplayName "BRaaS HPC Render Engine" -Direction Inbound -Protocol TCP -LocalPort 7000,7001 -Action Allow
+New-NetFirewallRule -DisplayName "BRaaS HPC Render Engine" -Direction Inbound -Protocol TCP -LocalPort 7000,7001 -RemoteAddress <client-ip> -Action Allow
 ```
 
 ## Performance Tips
 
+1. **Use a Stream Codec**: LHC (lossless/near lossless half float) or GPUJPEG reduce the bandwidth considerably
 2. **Adjust Pixel Format**: Use U8 for preview, F32 for final renders
 3. **Network Optimization**: Use low-latency networks (10GbE or faster) for best results
-4. **Multi-Connection Support**: The library supports up to 100 simultaneous connections (configurable)
+4. **Time Steps**: `set_timestep()` selects one of up to 100 port offsets (one connection per time step)
 
 ## Troubleshooting
 
@@ -509,9 +562,12 @@ New-NetFirewallRule -DisplayName "BRaaS HPC Render Engine" -Direction Inbound -P
 - Verify server resources (CPU/memory)
 
 # License
-This software is licensed under the terms of the [GNU General Public License](https://github.com/It4innovations/braas-hpc/blob/main/LICENSE).
+This software is licensed under the terms of the [GNU General Public License v3.0 or later](https://github.com/It4innovations/braas-hpc-renderengine/blob/main/LICENSE). The GPUJPEG submodule (`submodules/braas-hpc-gpujpeg`, based on CESNET GPUJPEG) keeps its own BSD-style license (see its `COPYING`).
 
 # Acknowledgement
 This work was supported by the Ministry of Education, Youth and Sports of the Czech Republic through the e-INFRA CZ (ID:90254).
 
 This work was supported by the SPACE project. This project has received funding from the European High- Performance Computing Joint Undertaking (JU) under grant agreement No 101093441. This project has received funding from the Ministry of Education, Youth and Sports of the Czech Republic (ID: MC2304).
+
+# Development
+AI agent harnesses were used for selected development, testing, and optimization tasks.
