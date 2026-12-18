@@ -153,6 +153,7 @@ FEATURE_LHC = 4
 FEATURE_HDR_BLOCK = 8
 FEATURE_GPU = 16
 FEATURE_PIXFMT_NEGOTIATION = 32
+FEATURE_COPY_PIXELS = 64
 
 _has_negotiation_api = hasattr(_renderengine_dll, "get_build_features")
 if _has_negotiation_api:
@@ -279,6 +280,40 @@ def has_opengl():
     """Return True if the library can draw the frames (draw_texture) - built with WITH_CLIENT_EPOXY."""
     return (get_build_features() & FEATURE_OPENGL) != 0
 
+# Drawing with any GPU API: the caller copies the frames (copy_pixels) instead of draw_texture()
+_has_copy_pixels_api = hasattr(_renderengine_dll, "copy_pixels")
+if _has_copy_pixels_api:
+    _renderengine_dll.set_opengl_display.argtypes = [c_int32]
+    _renderengine_dll.copy_pixels.argtypes = [c_void_p, ctypes.c_ulonglong, POINTER(c_int32), POINTER(c_int32),
+                                              POINTER(c_int32)]
+    _renderengine_dll.copy_pixels.restype = c_int32
+    _renderengine_dll.get_frame_counter.restype = ctypes.c_ulonglong
+
+def has_copy_pixels():
+    """Return True if the frames can be copied with copy_pixels() and drawn with any GPU API."""
+    return _has_copy_pixels_api
+
+def set_opengl_display(enabled):
+    """False: the library does not call OpenGL, the caller draws the frames (copy_pixels). Call before client_init."""
+    if _has_copy_pixels_api:
+        _renderengine_dll.set_opengl_display(1 if enabled else 0)
+
+def copy_pixels(pixels, size):
+    """Copy the last frame into pixels (address, size in bytes).
+
+    Return (result, width, height, pixel_bits): result 0 = copied, 1 = size too small, -1 = no frame yet.
+    The frame is RGBA with pixel_bits 8 (unsigned byte), 16 (half float) or 32 (float) per channel,
+    bottom row first.
+    """
+    width, height, bits = c_int32(0), c_int32(0), c_int32(0)
+    result = _renderengine_dll.copy_pixels(pixels, size, ctypes.byref(width), ctypes.byref(height),
+                                           ctypes.byref(bits))
+    return result, width.value, height.value, bits.value
+
+def get_frame_counter():
+    """Return the number of frames received on the current connection."""
+    return _renderengine_dll.get_frame_counter() if _has_copy_pixels_api else 0
+
 def get_pixel_format_source():
     """Return where the pixel format of the current connection comes from (PIXFMT_SOURCE_*)."""
     return _renderengine_dll.get_pixel_format_source() if _has_negotiation_api else PIXFMT_SOURCE_CLIENT
@@ -367,9 +402,14 @@ __all__ = [
     'FEATURE_HDR_BLOCK',
     'FEATURE_GPU',
     'FEATURE_PIXFMT_NEGOTIATION',
+    'FEATURE_COPY_PIXELS',
     'has_pixel_format_negotiation',
     'get_build_features',
     'has_opengl',
+    'has_copy_pixels',
+    'set_opengl_display',
+    'copy_pixels',
+    'get_frame_counter',
     'get_pixel_format_source',
     'get_last_error_message',
 ]

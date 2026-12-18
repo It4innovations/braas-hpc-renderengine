@@ -363,6 +363,9 @@ finally:
 | `set_resolution(width, height)` | Set resolution |
 | `set_pixsize(size)` | Set bits per channel (8=U8, 16=half float, 32=F32); client: 0 = Auto (follow the server) |
 | `get_pixsize()` | Get current bits per channel (client: the format negotiated with the server) |
+| `copy_pixels(buf, size, &w, &h, &bits)` | Client: copy the last received frame (RGBA, `bits` per channel: 8 = U8, 16 = half float, 32 = float) into `buf` of `size` bytes; returns 0 = copied, 1 = `buf` too small (`w`, `h`, `bits` are set, call again with `w*h*bits/2` bytes), -1 = no frame yet |
+| `get_frame_counter()` | Client: number of frames received since `client_init()`; a new value means a new frame for `copy_pixels()` |
+| `set_opengl_display(on)` | Client: 1 (default) = keep the OpenGL texture for `draw_texture()`, 0 = no OpenGL calls (frames are taken with `copy_pixels()`); call it before `client_init()` |
 
 ### Pixel Format Negotiation
 
@@ -388,7 +391,7 @@ half), and a server whose pixels are not half floats (`set_pixsize(8)`/`(32)`) c
 |----------|-------------|
 | `get_pixel_format_source()` | 0 no frame yet, 1 announced, 2 frame header, 3 older server: client settings, 4 older server: detected |
 | `get_last_error_message()` | Last connection/protocol error as a message for the user ("" = none) |
-| `get_build_features()` | Bit mask: 1 OpenGL (`WITH_CLIENT_EPOXY`), 2 GPUJPEG, 4 LHC, 8 HDR block codec, 16 GPU buffers, 32 negotiation |
+| `get_build_features()` | Bit mask: 1 OpenGL (`WITH_CLIENT_EPOXY`), 2 GPUJPEG, 4 LHC, 8 HDR block codec, 16 GPU buffers, 32 negotiation, 64 `copy_pixels()` |
 
 ### Stream Codecs
 
@@ -449,9 +452,12 @@ The library can be integrated into Blender as a render engine addon:
 1. Import the Python module in your Blender addon
 2. Use `client_init()` to connect to a remote HPC render server
 3. Implement `RenderEngine` class methods to send camera data and receive pixels
-4. Display received pixels in the viewport (`view_draw`): with `WITH_CLIENT_EPOXY` the library uploads the frame
-   into an OpenGL texture that `draw_texture()` binds. This needs Blender's OpenGL GPU backend
-   (Blender 5.3 uses Vulkan by default: *Preferences > System > Display Graphics > Backend: OpenGL*, or start Blender with `--gpu-backend opengl`)
+4. Display received pixels in the viewport (`view_draw`):
+   - with Blender's OpenGL GPU backend and `WITH_CLIENT_EPOXY`, the library uploads the frame into an OpenGL
+     texture that `draw_texture()` binds (CUDA-OpenGL interop, no CPU copy);
+   - with any GPU backend (Vulkan, Metal, OpenGL), call `set_opengl_display(0)` before `client_init()`, take every new
+     frame (`get_frame_counter()`) with `copy_pixels()` and upload it into a `gpu.types.GPUTexture`
+     (`RGBA16F`/`RGBA32F`) of the Blender GPU module
 
 The ready-made add-on is [braas-hpc-renderengine-addon](https://github.com/It4innovations/braas-hpc-renderengine-addon) (Blender 5.2+).
 
@@ -490,7 +496,21 @@ int texture_id = get_texture_id();
 draw_texture();
 ```
 
-This enables direct rendering to OpenGL windows without CPU memory copies.
+This enables direct rendering to OpenGL windows without CPU memory copies. If the OpenGL context does not run on
+the CUDA GPU (e.g. Mesa or a second GPU), the CUDA-OpenGL interop cannot be registered; the library then copies the
+frame through the CPU (`glBufferSubData`) and prints a message once.
+
+Without OpenGL (`set_opengl_display(0)`, or a build without `WITH_CLIENT_EPOXY`) use `copy_pixels()`:
+
+```cpp
+static unsigned long long last = 0;
+if (get_frame_counter() != last) {
+    int w, h, bits;
+    int r = copy_pixels(buf.data(), buf.size(), &w, &h, &bits);
+    if (r == 1) { buf.resize((size_t)w * h * bits / 2); r = copy_pixels(buf.data(), buf.size(), &w, &h, &bits); }
+    if (r == 0) { last = get_frame_counter(); /* upload buf (w x h RGBA, bits per channel) */ }
+}
+```
 
 ## Network Configuration
 

@@ -41,6 +41,7 @@
 #define RENDERENGINE_FEATURE_HDR_BLOCK 8               // WITH_CLIENT_HDR_BLOCK_CODEC
 #define RENDERENGINE_FEATURE_GPU 16                    // CUDA/HIP buffers
 #define RENDERENGINE_FEATURE_PIXFMT_NEGOTIATION 32     // renderengine_pixel_format
+#define RENDERENGINE_FEATURE_COPY_PIXELS 64            // copy_pixels(): draw the frames with any GPU API
 
 #ifdef __cplusplus
 extern "C"
@@ -165,6 +166,18 @@ extern "C"
 
 	// Compile time features of the library (RENDERENGINE_FEATURE_* bit mask).
 	BRAAS_HPC_EXPORT_DLL int BRAAS_HPC_EXPORT_STD get_build_features();
+
+	// Drawing without the OpenGL texture of the library (e.g. Blender with the Metal or Vulkan GPU
+	// backend): set_opengl_display(0) before client_init() keeps the library from calling OpenGL,
+	// the caller copies the last frame with copy_pixels() and draws it itself.
+	BRAAS_HPC_EXPORT_DLL void BRAAS_HPC_EXPORT_STD set_opengl_display(int enabled);
+	// Copies the last frame (RGBA, pixel_bits 8 = unsigned byte, 16 = half float, 32 = float per
+	// channel, bottom row first) into pixels. Returns 0 on success, 1 if size (bytes) is too small,
+	// -1 if there is no frame yet; width, height and pixel_bits are set in any case.
+	BRAAS_HPC_EXPORT_DLL int BRAAS_HPC_EXPORT_STD copy_pixels(void* pixels, unsigned long long size,
+		int* width, int* height, int* pixel_bits);
+	// Number of frames received on the current connection (a new frame changes it)
+	BRAAS_HPC_EXPORT_DLL unsigned long long BRAAS_HPC_EXPORT_STD get_frame_counter();
 
 
 #ifdef __cplusplus

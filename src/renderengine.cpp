@@ -211,12 +211,24 @@ std::string g_last_error;              // last protocol error, for the user inte
 // drawing thread
 std::recursive_mutex g_buffers_mutex;
 
+// set_opengl_display(0): the caller draws the frames itself (copy_pixels), no OpenGL calls
+bool g_opengl_display = true;
+// frames received on the current connection (copy_pixels() callers upload only new frames)
+unsigned long long g_frame_counter = 0;
+
 #ifdef WITH_CLIENT_EPOXY
 // what the GL texture and PBO were allocated for (draw_texture() follows the buffers lazily)
 bool g_gl_allocated = false;
 int g_gl_width = 0;
 int g_gl_height = 0;
 size_t g_gl_pix_size = 0;
+#if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
+// CUDA-OpenGL interop: not available when the OpenGL context is not on the NVIDIA GPU (e.g. a display
+// GPU of another vendor or software OpenGL), then the frames go to the PBO through the CPU
+bool g_gl_interop = false;
+bool g_gl_interop_reported = false;
+std::vector<char> g_gl_staging;
+#endif
 #endif
 
 static void set_last_error(const std::string& message)
@@ -469,7 +481,12 @@ static void setup_gl()
 	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
 #if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
-	cuda_assert(gpuGLRegisterBufferObject(g_bufferId));
+	g_gl_interop = !gpu_error(gpuGLRegisterBufferObject(g_bufferId));
+	if (!g_gl_interop && !g_gl_interop_reported) {
+		g_gl_interop_reported = true;
+		printf("CUDA-OpenGL interop is not available (the OpenGL context is not on the NVIDIA GPU): "
+			"the frames are copied to the texture through the CPU\n");
+	}
 #endif
 
 	g_gl_allocated = true;
@@ -484,7 +501,9 @@ static void free_gl()
 		return;
 
 #if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
-	cuda_assert(cudaGLUnregisterBufferObject(g_bufferId));
+	if (g_gl_interop)
+		cuda_assert(cudaGLUnregisterBufferObject(g_bufferId));
+	g_gl_interop = false;
 #endif
 	glDeleteBuffers(1, &g_bufferId);
 	glDeleteTextures(1, &g_textureId);
@@ -563,10 +582,20 @@ void draw_texture_internal(bool use_gl)
 			return;
 
 #if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
-		cuda_assert(cudaGLMapBufferObject((void**)&g_pixels_buf_d, g_bufferId));
-		cuda_assert(cudaMemcpy(g_pixels_buf_d, g_pixels_buf_recv_d, (size_t)g_renderengine_data.width * g_renderengine_data.height * 4 * PIX_SIZE,
-			cudaMemcpyDeviceToDevice));
-		cuda_assert(cudaGLUnmapBufferObject(g_bufferId));
+		const size_t frame_bytes = (size_t)g_renderengine_data.width * g_renderengine_data.height * 4 * PIX_SIZE;
+		if (g_gl_interop) {
+			cuda_assert(cudaGLMapBufferObject((void**)&g_pixels_buf_d, g_bufferId));
+			cuda_assert(cudaMemcpy(g_pixels_buf_d, g_pixels_buf_recv_d, frame_bytes, cudaMemcpyDeviceToDevice));
+			cuda_assert(cudaGLUnmapBufferObject(g_bufferId));
+		}
+		else {
+			// the decoded frame is in the device buffer (the host buffer may hold compressed data)
+			g_gl_staging.resize(frame_bytes);
+			cuda_assert(gpuMemcpy(g_gl_staging.data(), g_pixels_buf_recv_d, frame_bytes, gpuMemcpyDeviceToHost));
+			glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
+			glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, frame_bytes, g_gl_staging.data());
+			glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+		}
 #else
 		// Without CUDA, copy from CPU buffer to PBO using OpenGL
 		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
@@ -660,7 +689,7 @@ void draw_texture_internal(bool use_gl)
 }
 
 void draw_texture() {
-	draw_texture_internal(true);
+	draw_texture_internal(g_opengl_display);
 }
 
 //////////////////////////
@@ -714,7 +743,7 @@ void resize_internal(int width, int height, bool use_gl)
 
 void resize(int width, int height)
 {
-	resize_internal(width, height, true);
+	resize_internal(width, height, g_opengl_display);
 }
 
 static_assert(sizeof(renderengine_frame_header) == 32, "renderengine_frame_header must be 32 bytes");
@@ -954,6 +983,8 @@ int recv_pixels_data()
 			return 1;
 		}
 	}
+
+	g_frame_counter++;
 
 //#ifdef _WIN32
 	displayFPS(1, get_current_samples());
@@ -1266,6 +1297,7 @@ void client_init(const char* server,
 	g_pixfmt_source = PIXFMT_SOURCE_NONE;
 	g_verify_legacy_guess = false;
 	g_last_error.clear();
+	g_frame_counter = 0;
 	// (a previous connection may have switched the format: start from the settings of the client)
 	if (g_renderengine_data.stream.codec == RENDERENGINE_CODEC_LEGACY) {
 		if (!g_pixsize_auto)
@@ -1295,7 +1327,7 @@ void client_init(const char* server,
 	//memset(&g_renderengine_data, 0, sizeof(renderengine_data));
 	//memset(&g_hs_data_state, 0, sizeof(BRaaSHPCDataState));
 
-	resize_internal(w, h, true);
+	resize_internal(w, h, g_opengl_display);
 }
 
 void server_init(const char* server,
@@ -1478,6 +1510,38 @@ void set_pixels(void* pixels, bool device)
 	}
 }
 
+void set_opengl_display(int enabled)
+{
+	g_opengl_display = (enabled != 0);
+}
+
+int copy_pixels(void* pixels, unsigned long long size, int* width, int* height, int* pixel_bits)
+{
+	// the render thread reallocates the buffers for another pixel format or size
+	std::lock_guard<std::recursive_mutex> lock(g_buffers_mutex);
+
+	if (width)
+		*width = g_renderengine_data.width;
+	if (height)
+		*height = g_renderengine_data.height;
+	if (pixel_bits)
+		*pixel_bits = get_pixsize();
+
+	if (g_pixels_buf == NULL || g_frame_counter == 0)
+		return -1;
+	const size_t needed = (size_t)g_renderengine_data.width * g_renderengine_data.height * 4 * PIX_SIZE;
+	if (pixels == NULL || size < needed)
+		return 1;
+
+	get_pixels(pixels);
+	return 0;
+}
+
+unsigned long long get_frame_counter()
+{
+	return g_frame_counter;
+}
+
 unsigned long long int get_gpu_buffer() {
 	return (unsigned long long int)g_pixels_buf_recv_d;
 }
@@ -1593,7 +1657,7 @@ const char* get_last_error_message()
 
 int get_build_features()
 {
-	int features = RENDERENGINE_FEATURE_PIXFMT_NEGOTIATION;
+	int features = RENDERENGINE_FEATURE_PIXFMT_NEGOTIATION | RENDERENGINE_FEATURE_COPY_PIXELS;
 #ifdef WITH_CLIENT_EPOXY
 	features |= RENDERENGINE_FEATURE_OPENGL;
 #endif
